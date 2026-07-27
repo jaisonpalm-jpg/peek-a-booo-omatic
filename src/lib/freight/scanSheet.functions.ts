@@ -8,13 +8,15 @@ const ImageDataUrl = z
   .max(15_000_000)
   .refine((s) => s.startsWith("data:image/"), "Must be an image data URL");
 
-const InputSchema = z.object({
-  // Backwards-compatible: accept either a single imageDataUrl or an array of images.
-  imageDataUrl: ImageDataUrl.optional(),
-  images: z.array(ImageDataUrl).min(1).max(30).optional(),
-}).refine((v) => v.imageDataUrl || (v.images && v.images.length > 0), {
-  message: "Provide at least one image",
-});
+const InputSchema = z
+  .object({
+    // Backwards-compatible: accept either a single imageDataUrl or an array of images.
+    imageDataUrl: ImageDataUrl.optional(),
+    images: z.array(ImageDataUrl).min(1).max(30).optional(),
+  })
+  .refine((v) => v.imageDataUrl || (v.images && v.images.length > 0), {
+    message: "Provide at least one image",
+  });
 
 const PieceSchema = z.object({
   description: z.string().min(1).max(200),
@@ -38,108 +40,112 @@ Extract every line item as a piece with:
 
 Return ONLY via the extract_pieces tool. Do not fabricate pieces. Skip header rows, totals, and notes.`;
 
+const GEMINI_MODEL = "gemini-2.5-flash";
+
+function dataUrlToInlineData(dataUrl: string): { mimeType: string; data: string } {
+  const match = /^data:(image\/[a-zA-Z+.-]+);base64,(.+)$/.exec(dataUrl);
+  if (!match) {
+    throw new Error("Image data URL must be base64-encoded (data:image/...;base64,...).");
+  }
+  return { mimeType: match[1], data: match[2] };
+}
+
 export const scanBuildSheet = createServerFn({ method: "POST" })
   .inputValidator((data: unknown) => InputSchema.parse(data))
   .handler(async ({ data }) => {
-    const apiKey = process.env.LOVABLE_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      throw new Error("LOVABLE_API_KEY is not configured on the server.");
+      throw new Error("GEMINI_API_KEY is not configured on the server.");
     }
 
     const tool = {
-      type: "function" as const,
-      function: {
-        name: "extract_pieces",
-        description: "Return the freight pieces extracted from the build sheet image.",
-        parameters: {
-          type: "object",
-          properties: {
-            pieces: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  description: { type: "string" },
-                  length: { type: "number", description: "Length in inches" },
-                  width: { type: "number", description: "Width in inches" },
-                  height: { type: "number", description: "Height in inches" },
-                  qty: { type: "integer", minimum: 1 },
+      functionDeclarations: [
+        {
+          name: "extract_pieces",
+          description: "Return the freight pieces extracted from the build sheet image.",
+          parameters: {
+            type: "object",
+            properties: {
+              pieces: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    description: { type: "string" },
+                    length: { type: "number", description: "Length in inches" },
+                    width: { type: "number", description: "Width in inches" },
+                    height: { type: "number", description: "Height in inches" },
+                    qty: { type: "integer", minimum: 1 },
+                  },
+                  required: ["description", "length", "width", "height", "qty"],
                 },
-                required: ["description", "length", "width", "height", "qty"],
-                additionalProperties: false,
               },
+              notes: { type: "string" },
             },
-            notes: { type: "string" },
+            required: ["pieces"],
           },
-          required: ["pieces"],
-          additionalProperties: false,
         },
-      },
+      ],
     };
 
     const images = data.images ?? (data.imageDataUrl ? [data.imageDataUrl] : []);
 
-    const userContent: Array<
-      { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }
-    > = [
-      {
-        type: "text",
-        text:
-          images.length > 1
-            ? `Extract every freight piece from these ${images.length} build sheet pages. Treat them as one combined sheet. Return all dimensions in inches.`
-            : "Extract every freight piece from this build sheet. Return all dimensions in inches.",
-      },
-      ...images.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+    const promptText =
+      images.length > 1
+        ? `Extract every freight piece from these ${images.length} build sheet pages. Treat them as one combined sheet. Return all dimensions in inches.`
+        : "Extract every freight piece from this build sheet. Return all dimensions in inches.";
+
+    const parts: Array<{ text: string } | { inline_data: { mime_type: string; data: string } }> = [
+      { text: promptText },
+      ...images.map((url) => {
+        const { mimeType, data: base64 } = dataUrlToInlineData(url);
+        return { inline_data: { mime_type: mimeType, data: base64 } };
+      }),
     ];
 
-    const res = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": apiKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [{ role: "user", parts }],
+          tools: [tool],
+          tool_config: {
+            function_calling_config: { mode: "ANY", allowed_function_names: ["extract_pieces"] },
+          },
+        }),
       },
-      body: JSON.stringify({
-        model: "google/gemini-2.5-flash",
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: userContent },
-        ],
-        tools: [tool],
-        tool_choice: { type: "function", function: { name: "extract_pieces" } },
-      }),
-    });
+    );
 
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       if (res.status === 429) {
         throw new Error("Rate limit reached on the scanner. Please wait a moment and try again.");
       }
-      if (res.status === 402) {
-        throw new Error("AI credits exhausted. Add credits in Lovable Settings → Usage to keep scanning.");
-      }
       throw new Error(`Scanner failed (${res.status}): ${body.slice(0, 200)}`);
     }
 
     const json = (await res.json()) as {
-      choices?: Array<{
-        message?: {
-          tool_calls?: Array<{ function?: { arguments?: string } }>;
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ functionCall?: { name?: string; args?: unknown } }>;
         };
       }>;
     };
 
-    const argsStr = json.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
-    if (!argsStr) {
+    const args = json.candidates?.[0]?.content?.parts?.find(
+      (part) => part.functionCall?.name === "extract_pieces",
+    )?.functionCall?.args;
+
+    if (!args) {
       throw new Error("The scanner returned no structured result. Try a clearer photo.");
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(argsStr);
-    } catch {
-      throw new Error("Could not parse scanner response.");
-    }
-
-    const result = ResultSchema.parse(parsed);
+    const result = ResultSchema.parse(args);
     return result;
   });
